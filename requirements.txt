@@ -1,0 +1,7 @@
+# Python 3.14 compatibility: aiogram 3.23+ and aiohttp 3.13+
+aiogram>=3.23.0
+aiohttp>=3.13.0
+python-dotenv>=1.0.0
+tzdata>=2025.2
+qrcode[pil]>=8.2
+pyfiglet>=1.0.2
