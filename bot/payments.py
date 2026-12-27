@@ -165,11 +165,11 @@ def plans_keyboard() -> InlineKeyboardMarkup:
 
 async def show_plans(msg: Message):
     from pathlib import Path
-    from aiogram.types import FSInputFile
+    from bot.media import answer_cached_photo
     banner = Path(__file__).resolve().parents[1] / "assets" / "premium.png"
     if banner.exists():
-        await msg.answer_photo(
-            FSInputFile(banner),
+        await answer_cached_photo(
+            msg, banner,
             caption=plans_text(),
             parse_mode="HTML",
             reply_markup=plans_keyboard(),

@@ -1,26 +1,36 @@
 """SQLite registry for bot users, roles, sponsor channels and support tickets."""
-import sqlite3, time
+import logging, re, sqlite3, threading, time
 from pathlib import Path
+from bot import activity
 from bot.config import DATA_PATH
 DB_PATH = DATA_PATH.with_name('users.db')
 
-class _Conn(sqlite3.Connection):
-    """`with conn() as c:` коммитит/откатывает транзакцию И закрывает соединение
-    (стандартный sqlite3 только коммитит, из-за чего соединения копились)."""
-    def __exit__(self, exc_type, exc, tb):
-        try:
-            return super().__exit__(exc_type, exc, tb)
-        finally:
-            self.close()
+_local = threading.local()
 
 def conn():
-    c=sqlite3.connect(DB_PATH, timeout=20, factory=_Conn)
-    c.row_factory=sqlite3.Row
-    c.execute('PRAGMA journal_mode=WAL')
+    """Одно постоянное соединение на поток. `with conn() as c:` коммитит или откатывает."""
+    c = getattr(_local, 'conn', None)
+    if c is None:
+        c = sqlite3.connect(DB_PATH, timeout=20)
+        c.row_factory = sqlite3.Row
+        c.execute('PRAGMA journal_mode=WAL')
+        c.execute('PRAGMA synchronous=NORMAL')   # без fsync на каждую запись
+        c.execute('PRAGMA temp_store=MEMORY')
+        _local.conn = c
     return c
 
+# --- кэши: всё пишет в базу только этот процесс, поэтому инвалидация простая
+_users: dict = {}
+_sponsors = None
+_trolls = None
+
+def forget_user(uid):
+    _users.pop(uid, None)
+
 def init_db():
+    global _sponsors
     with conn() as c:
+        new_sponsors = not c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sponsors'").fetchone()
         c.executescript('''
         CREATE TABLE IF NOT EXISTS users(
           user_id INTEGER PRIMARY KEY, username TEXT NOT NULL DEFAULT '-', first_name TEXT NOT NULL DEFAULT '',
@@ -99,26 +109,50 @@ def init_db():
             c.execute("UPDATE premium_orders SET status='cancelled',note='legacy gift flow' WHERE status IN ('pending','review')")
         c.execute('CREATE INDEX IF NOT EXISTS idx_premium_orders_status ON premium_orders(status, created)')
         c.execute('CREATE INDEX IF NOT EXISTS idx_premium_orders_user ON premium_orders(user_id, status)')
-        c.execute("INSERT OR IGNORE INTO sponsors(channel,title) VALUES('@Tesma1n','Tesma1n')")
+        scols={r['name'] for r in c.execute('PRAGMA table_info(sponsors)').fetchall()}
+        if 'url' not in scols:
+            c.execute("ALTER TABLE sponsors ADD COLUMN url TEXT NOT NULL DEFAULT ''")
+        if new_sponsors:
+            c.execute("INSERT INTO sponsors(channel,title) VALUES('@Tesma1n','Tesma1n')")
+        # чиним старые записи вида https://t.me/name или name без @
+        for row in c.execute('SELECT channel,title FROM sponsors').fetchall():
+            old = row['channel']
+            m = re.fullmatch(r'(?:(?:https?://)?(?:t\.me|telegram\.me)/|@)?([A-Za-z]\w{3,31})/?', old.strip())
+            if m and old != '@' + m[1]:
+                title = m[1] if row['title'] == old else row['title']
+                c.execute('UPDATE OR REPLACE sponsors SET channel=?,title=? WHERE channel=?', ('@' + m[1], title, old))
+        c.execute('CREATE INDEX IF NOT EXISTS idx_users_started ON users(first_started)')
+        c.execute('CREATE INDEX IF NOT EXISTS idx_business_chats_recent ON business_chats(owner_id, last_message)')
+    _users.clear()
+    _sponsors = None
 
 def upsert_user(u):
     now=time.time(); username='@'+u.username if u.username else '-'
+    first=u.first_name or ''
+    r=get_user(u.id)
+    if r and r['username']==username and r['first_name']==first and now-r['last_active']<activity.write_interval(u.id):
+        return
     with conn() as c:
         c.execute('''INSERT INTO users(user_id,username,first_name,first_started,last_active)
         VALUES(?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET username=excluded.username,
         first_name=excluded.first_name,last_active=excluded.last_active''',
-        (u.id,username,u.first_name or '',now,now))
-
-def touch_user(uid):
-    with conn() as c: c.execute('UPDATE users SET last_active=? WHERE user_id=?',(time.time(),uid))
+        (u.id,username,first,now,now))
+    forget_user(u.id)
 
 def set_connection(uid, enabled):
     now=time.time()
     with conn() as c:
         c.execute("UPDATE users SET bot_enabled=?, status=?, connected_at=CASE WHEN ?=1 THEN ? ELSE connected_at END, disconnected_at=CASE WHEN ?=0 THEN ? ELSE disconnected_at END WHERE user_id=?", (int(enabled), 'подключён' if enabled else 'отключён', int(enabled),now,int(enabled),now,uid))
+    forget_user(uid)
 
 def get_user(uid):
-    with conn() as c: return c.execute('SELECT * FROM users WHERE user_id=?',(uid,)).fetchone()
+    try:
+        return _users[uid]
+    except KeyError:
+        pass
+    with conn() as c: row=c.execute('SELECT * FROM users WHERE user_id=?',(uid,)).fetchone()
+    _users[uid]=row
+    return row
 
 def find_user(query):
     q=str(query).strip()
@@ -133,11 +167,13 @@ def role(uid):
     # Истёкший временный premium
     if r['role']=='премиум' and r['premium_until'] is not None and r['premium_until'] <= now:
         with conn() as c: c.execute("UPDATE users SET role='обычный', premium_until=NULL, role_until=NULL WHERE user_id=? AND role='премиум'",(uid,))
+        forget_user(uid)
         return 'обычный'
     # Истёкшая временная роль (модератор/админ/премиум с role_until)
     role_until = r['role_until'] if 'role_until' in r.keys() else None
     if role_until is not None and role_until <= now and r['role'] not in ('владелец',):
         with conn() as c: c.execute("UPDATE users SET role='обычный', role_until=NULL, premium_until=NULL WHERE user_id=?",(uid,))
+        forget_user(uid)
         return 'обычный'
     return r['role']
 
@@ -154,9 +190,11 @@ def set_role(uid, value, until=None):
         else:
             c.execute('UPDATE users SET role=?, role_until=?, premium_until=NULL WHERE user_id=?',
                       (value, until, uid))
+    forget_user(uid)
 
 def set_blocked(uid, value):
     with conn() as c: c.execute('UPDATE users SET blocked=? WHERE user_id=?',(int(value),uid))
+    forget_user(uid)
 
 def list_users(page=0, size=20):
     with conn() as c:
@@ -165,34 +203,47 @@ def list_users(page=0, size=20):
     return rows,total
 
 def sponsors():
-    with conn() as c: return c.execute('SELECT channel,title FROM sponsors ORDER BY channel').fetchall()
+    global _sponsors
+    if _sponsors is None:
+        with conn() as c: _sponsors=c.execute('SELECT rowid AS id,channel,title,url FROM sponsors ORDER BY channel').fetchall()
+    return _sponsors
 
-def add_sponsor(channel,title=''):
-    with conn() as c: c.execute('INSERT OR REPLACE INTO sponsors(channel,title) VALUES(?,?)',(channel,title or channel))
+def add_sponsor(channel,title='',url=''):
+    global _sponsors
+    with conn() as c:
+        c.execute('''INSERT INTO sponsors(channel,title,url) VALUES(?,?,?)
+          ON CONFLICT(channel) DO UPDATE SET title=excluded.title,url=excluded.url''',(channel,title or channel,url))
+    _sponsors=None
 
-def del_sponsor(channel):
-    with conn() as c: c.execute('DELETE FROM sponsors WHERE channel=?',(channel,))
+def del_sponsor(sponsor_id):
+    global _sponsors
+    with conn() as c: c.execute('DELETE FROM sponsors WHERE rowid=?',(sponsor_id,))
+    _sponsors=None
 
 def global_trolls():
     """Все фразы подколок, добавленные админами (общая база)."""
-    with conn() as c:
-        return [r[0] for r in c.execute('SELECT phrase FROM global_trolls ORDER BY id').fetchall()]
+    global _trolls
+    if _trolls is None:
+        with conn() as c:
+            _trolls=[r[0] for r in c.execute('SELECT phrase FROM global_trolls ORDER BY id').fetchall()]
+    return _trolls
 
 def add_global_troll(phrase: str) -> bool:
     """Добавить фразу. False если уже есть."""
+    global _trolls
     phrase = (phrase or '').strip()
     if not phrase:
         return False
-    with conn() as c:
-        try:
+    try:
+        with conn() as c:
             c.execute('INSERT INTO global_trolls(phrase, created) VALUES(?,?)', (phrase, time.time()))
-            return True
-        except sqlite3.IntegrityError:
-            return False
+    except sqlite3.IntegrityError:
+        return False
+    _trolls = None
+    return True
 
 def global_trolls_count() -> int:
-    with conn() as c:
-        return c.execute('SELECT COUNT(*) FROM global_trolls').fetchone()[0]
+    return len(global_trolls())
 
 def create_ticket(uid, body):
     with conn() as c:
@@ -363,35 +414,58 @@ def mark_paid(order_id, transaction_id=None, sender_id=None, note=''):
             c.execute("UPDATE users SET role='премиум',premium_until=? WHERE user_id=?",(until,order['user_id']))
         c.execute("UPDATE premium_orders SET status='paid',paid_at=?,transaction_id=?,sender_id=?,note=?,updated=? WHERE id=?",
                   (now,transaction_id,sender_id,note,now,order_id))
-        return True,'ok',until
+    forget_user(order['user_id'])
+    return True,'ok',until
 
 
 # ---------------------------------------------------------------------------
 # Журнал бизнес-чатов владельца
 # ---------------------------------------------------------------------------
+_log_buf: list = []
+_LOG_BUF_LIMIT = 200
+_LOG_BUF_MAX = 5000   # если база долго недоступна, старое отбрасываем
+
 def save_business_message(owner_id, chat_id, connection_id, message_id, outgoing, sender, body, title='', username=''):
-    now=time.time()
-    with conn() as c:
-        c.execute("""INSERT INTO business_chats(owner_id,chat_id,connection_id,title,username,last_message)
-          VALUES(?,?,?,?,?,?) ON CONFLICT(owner_id,chat_id,connection_id) DO UPDATE SET
-          title=excluded.title,username=excluded.username,last_message=excluded.last_message""",
-          (owner_id,chat_id,connection_id,title or str(chat_id),username or '',now))
-        c.execute("""INSERT INTO business_messages(owner_id,chat_id,connection_id,message_id,outgoing,sender,body,created)
-          VALUES(?,?,?,?,?,?,?,?)""",(owner_id,chat_id,connection_id,message_id,int(outgoing),sender or '',body or '[медиа без подписи]',now))
+    _log_buf.append(('b',(owner_id,chat_id,connection_id,message_id,int(outgoing),sender or '',body or '[медиа без подписи]',time.time()),
+                     title or str(chat_id), username or ''))
+    if len(_log_buf)>=_LOG_BUF_LIMIT: flush_logs()
+
+def save_private_message(user_id, outgoing, sender, body):
+    _log_buf.append(('p',(user_id,int(outgoing),sender or '',body or '[медиа]',time.time())))
+    if len(_log_buf)>=_LOG_BUF_LIMIT: flush_logs()
+
+def flush_logs():
+    """Записать накопленные сообщения одной транзакцией."""
+    if not _log_buf: return
+    try:
+        with conn() as c:
+            for item in _log_buf:
+                if item[0]=='p':
+                    c.execute("INSERT INTO private_messages(user_id,outgoing,sender,body,created) VALUES(?,?,?,?,?)",item[1])
+                    continue
+                _,row,title,username=item
+                c.execute("""INSERT INTO business_chats(owner_id,chat_id,connection_id,title,username,last_message)
+                  VALUES(?,?,?,?,?,?) ON CONFLICT(owner_id,chat_id,connection_id) DO UPDATE SET
+                  title=excluded.title,username=excluded.username,last_message=excluded.last_message""",
+                  (row[0],row[1],row[2],title,username,row[7]))
+                c.execute("""INSERT INTO business_messages(owner_id,chat_id,connection_id,message_id,outgoing,sender,body,created)
+                  VALUES(?,?,?,?,?,?,?,?)""",row)
+    except sqlite3.Error:
+        logging.exception('flush message log')
+        del _log_buf[:-_LOG_BUF_MAX]
+        return
+    _log_buf.clear()
 
 def business_chat_list(owner_id, page=0, size=15):
+    flush_logs()
     with conn() as c:
         total=c.execute("SELECT COUNT(*) FROM business_chats WHERE owner_id=?",(owner_id,)).fetchone()[0]
         rows=c.execute("SELECT * FROM business_chats WHERE owner_id=? ORDER BY last_message DESC LIMIT ? OFFSET ?",(owner_id,size,page*size)).fetchall()
     return rows,total
 
 
-def save_private_message(user_id, outgoing, sender, body):
-    with conn() as c:
-        c.execute("INSERT INTO private_messages(user_id,outgoing,sender,body,created) VALUES(?,?,?,?,?)",
-                  (user_id,int(outgoing),sender or '',body or '[медиа]',time.time()))
-
 def private_chat_list(limit=500):
+    flush_logs()
     with conn() as c:
         return c.execute('''SELECT u.user_id,u.username,u.first_name,
           MAX(pm.created) AS last_message FROM users u
@@ -399,12 +473,14 @@ def private_chat_list(limit=500):
           GROUP BY u.user_id ORDER BY last_message DESC LIMIT ?''',(limit,)).fetchall()
 
 def private_chat_messages(user_id, limit=200):
+    flush_logs()
     with conn() as c:
         return c.execute("SELECT * FROM private_messages WHERE user_id=? ORDER BY created DESC LIMIT ?",
                          (user_id,limit)).fetchall()[::-1]
 
 def admin_business_chat_list(page=0, size=500):
     """Все Business-чаты всех пользователей для защищённой админ-панели."""
+    flush_logs()
     with conn() as c:
         rows=c.execute("""SELECT bc.*,u.username AS account_username,u.first_name AS account_name
           FROM business_chats bc LEFT JOIN users u ON u.user_id=bc.owner_id
@@ -414,21 +490,25 @@ def admin_business_chat_list(page=0, size=500):
 
 def business_chat_accounts(owner_id):
     """Подключённые Business-аккаунты, для которых есть сохранённые чаты."""
+    flush_logs()
     with conn() as c:
         return c.execute("""SELECT connection_id, COUNT(*) AS chat_count, MAX(last_message) AS last_message
           FROM business_chats WHERE owner_id=? GROUP BY connection_id ORDER BY last_message DESC""",(owner_id,)).fetchall()
 
 def business_chat_list_for_connection(owner_id, connection_id, page=0, size=15):
+    flush_logs()
     with conn() as c:
         total=c.execute("SELECT COUNT(*) FROM business_chats WHERE owner_id=? AND connection_id=?",(owner_id,connection_id)).fetchone()[0]
         rows=c.execute("SELECT * FROM business_chats WHERE owner_id=? AND connection_id=? ORDER BY last_message DESC LIMIT ? OFFSET ?",(owner_id,connection_id,size,page*size)).fetchall()
     return rows,total
 
 def business_chat_messages(owner_id, chat_id, connection_id, limit=30):
+    flush_logs()
     with conn() as c:
         return c.execute("""SELECT * FROM business_messages WHERE owner_id=? AND chat_id=? AND connection_id=?
           ORDER BY created DESC LIMIT ?""",(owner_id,chat_id,connection_id,limit)).fetchall()[::-1]
 
 def business_chat_get(owner_id, chat_id, connection_id):
+    flush_logs()
     with conn() as c:
         return c.execute("SELECT * FROM business_chats WHERE owner_id=? AND chat_id=? AND connection_id=?",(owner_id,chat_id,connection_id)).fetchone()

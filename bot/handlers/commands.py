@@ -209,7 +209,7 @@ async def command(c: Ctx, name: str, arg: str):
             return await c.reply("🛡 Антимут выключен. Сообщения снова уходят как обычно.")
         cd["onmute"] = True
         await c.reply(
-            "🛡 <b>Антимут включён</b>\\n"
+            "🛡 <b>Антимут включён</b>\n"
             "Выключить: .onmute off"
         )
 
@@ -627,7 +627,7 @@ async def command(c: Ctx, name: str, arg: str):
             return await c.reply("Пример: .ascii hi")
         try:
             import pyfiglet
-            art = pyfiglet.figlet_format(arg[:20], font="standard")
+            art = await asyncio.to_thread(pyfiglet.figlet_format, arg[:20], font="standard")
             if len(art) > 4000:
                 art = art[:4000]
             await c.reply(f"<pre>{art}</pre>" if False else art)  # plain
@@ -746,7 +746,7 @@ async def command(c: Ctx, name: str, arg: str):
         if not arg:
             return await c.reply("Пример: .qr https://example.com")
         try:
-            data = make_qr(arg)
+            data = await asyncio.to_thread(make_qr, arg)
             await c.bot.send_photo(
                 c.chat,
                 BufferedInputFile(data, filename="qr.png"),

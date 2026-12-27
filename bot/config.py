@@ -22,13 +22,17 @@ PROXY = (os.getenv("PROXY") or os.getenv("TELEGRAM_PROXY") or "").strip() or Non
 
 SPAM_LIMIT = 30
 SPAM_PREMIUM_LIMIT = 500
-SPAM_DELAY = 0.005
+SPAM_DELAY = 0.0001
 TROLL_LIMIT = 300
 WEBAPP_URL = (os.getenv('WEBAPP_URL') or '').strip()
 WEBAPP_HOST = os.getenv('WEBAPP_HOST', '127.0.0.1')
 WEBAPP_PORT = int(os.getenv('WEBAPP_PORT') or 8080)
 # Пароль отдельного входа в веб-админку (обязательно задайте в .env)
 ADMIN_PASSWORD = os.getenv('ADMIN_PASSWORD', '').strip()
+# 1 — не пускать никого, пока бот не может проверить канал (не админ и т.п.).
+# 0 — такой канал временно пропускается, владельцу приходит предупреждение.
+SPONSOR_STRICT = (os.getenv("SPONSOR_STRICT") or "0").strip() == "1"
+
 REPLY_COOLDOWN = 600       # пауза между ответами .afk / .sleep в одном чате (сек)
 AUTO_IDLE = 120            # сколько секунд владелец молчит, чтобы считаться «не в сети» для .auto
 AI_DAILY_LIMIT = 50

@@ -1,10 +1,13 @@
+import asyncio
 import json
 import logging
 import re
+import threading
 import time
 from collections import defaultdict, deque
 
 from bot.config import DATA_PATH
+from bot.userdb import flush_logs
 
 db = {"owners": {}, "reminders": [], "games": {}}
 if DATA_PATH.exists():
@@ -28,10 +31,50 @@ bot_info = {"username": ""}  # заполняется при старте
 FOREVER = -1  # значение cd["mute"] для бессрочного мута
 
 
+_dirty = False
+_write_lock = threading.Lock()
+
+
 def save():
-    tmp = DATA_PATH.with_suffix(".tmp")
-    tmp.write_text(json.dumps(db, ensure_ascii=False, indent=1), "utf-8")
-    tmp.replace(DATA_PATH)
+    """Пометить data.json на сохранение. Пишет flush_loop, не блокируя бота."""
+    global _dirty
+    _dirty = True
+
+
+def _take_snapshot():
+    global _dirty
+    if not _dirty:
+        return None
+    _dirty = False
+    return json.dumps(db, ensure_ascii=False, separators=(",", ":"))
+
+
+def _write(text):
+    with _write_lock:
+        tmp = DATA_PATH.with_suffix(".tmp")
+        tmp.write_text(text, "utf-8")
+        tmp.replace(DATA_PATH)
+
+
+def flush_data():
+    """Синхронная запись — при остановке и перед бэкапом."""
+    text = _take_snapshot()
+    if text is not None:
+        _write(text)
+
+
+async def flush_loop(interval: float = 2.0):
+    global _dirty
+    while True:
+        await asyncio.sleep(interval)
+        try:
+            flush_logs()
+            text = _take_snapshot()
+            if text is not None:
+                await asyncio.to_thread(_write, text)
+        except Exception:
+            _dirty = True
+            logging.exception("flush")
 
 
 def _owner_defaults():

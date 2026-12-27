@@ -7,7 +7,7 @@ import string
 import time
 from pathlib import Path
 
-from aiogram.types import Message, BotCommand, FSInputFile
+from aiogram.types import Message, BotCommand
 
 from bot.commands_registry import help_text, card, COMMANDS
 from bot.config import OWNER_ID, TZ_NAME, SPAM_LIMIT, TROLL_LIMIT, is_allowed
@@ -15,7 +15,10 @@ from bot.keyboards import main_menu_kb, sections_kb, user_main_kb, connect_inlin
 from bot.storage import (
     owner_data, connections, db, save, bot_info, mute_left, FOREVER,
 )
-from bot.userdb import (init_db, upsert_user, get_user, find_user, role, is_blocked, sponsors, create_ticket, all_user_ids, add_sponsor)
+from bot import activity
+from bot.media import answer_cached_photo
+from bot.sponsors import is_subscribed, add_from_message, admin_menu, buttons as sponsor_buttons
+from bot.userdb import (upsert_user, get_user, find_user, role, is_blocked, create_ticket, all_user_ids, save_private_message)
 
 PENDING = {}
 log = logging.getLogger("private")
@@ -27,11 +30,6 @@ MENU_BUTTONS = {
     "🏠 Главное меню",  # совместимость со старой клавиатурой
 }
 
-# Кэш подписки на каналы: uid -> (ok: bool, checked_at: float)
-# Не дергаем Telegram API на каждое сообщение и не спамим «подпишись».
-_SUB_CACHE: dict[int, tuple[bool, float]] = {}
-_SUB_CACHE_TTL = 3600          # 1 час — после успешной проверки
-_SUB_FAIL_TTL = 120            # 2 мин — после неуспеха (чтобы не долбить API)
 _SUB_NOTIFY_COOLDOWN = 600     # не чаще раза в 10 мин уведомлять о подписке
 _SUB_LAST_NOTIFY: dict[int, float] = {}
 
@@ -72,15 +70,16 @@ async def _refresh_connection_state(bot, uid: int):
     od = owner_data(uid)
     live = []
     known = list(od.get("conn_ids", []))
-    for cid in known:
-        try:
-            conn = await bot.get_business_connection(cid)
-            connections[cid] = conn
-            if conn.user.id == uid and conn.is_enabled:
-                live.append(conn)
-        except Exception:
+    results = await asyncio.gather(*(bot.get_business_connection(cid) for cid in known),
+                                   return_exceptions=True)
+    for cid, conn in zip(known, results):
+        if isinstance(conn, Exception):
             # A revoked/deleted connection may no longer be queryable.
             connections.pop(cid, None)
+            continue
+        connections[cid] = conn
+        if conn.user.id == uid and conn.is_enabled:
+            live.append(conn)
     enabled = bool(live)
     from bot.userdb import set_connection
     set_connection(uid, enabled)
@@ -104,7 +103,7 @@ async def _send_main_menu(msg: Message, uid: int | None = None):
     is_admin = role(uid) in ("администратор", "владелец")
     welcome = Path(__file__).resolve().parents[2] / "assets" / "welcome.png"
     if welcome.exists():
-        await msg.answer_photo(FSInputFile(welcome), caption=_welcome_text(), parse_mode="HTML", reply_markup=user_main_kb(is_admin))
+        await answer_cached_photo(msg, welcome, caption=_welcome_text(), parse_mode="HTML", reply_markup=user_main_kb(is_admin))
     else:
         await msg.answer(_welcome_text(), parse_mode="HTML", reply_markup=user_main_kb(is_admin))
 
@@ -144,52 +143,9 @@ async def _status(msg: Message, bot, uid: int):
     )
 
 
-async def _is_subscribed(bot, uid, force: bool = False) -> bool:
-    """Подписан ли пользователь на ВСЕ обязательные каналы.
-
-    - Админы/владелец — всегда да.
-    - Результат кэшируется (успех ~1 ч, отказ ~2 мин), чтобы не проверять на каждое сообщение.
-    - Если API не отвечает / бот не админ канала — считаем НЕподписанным (обойти нельзя).
-    """
-    if role(uid) in ("администратор", "владелец"):
-        return True
-    channels = list(sponsors())
-    if not channels:
-        return True
-
-    now = time.time()
-    if not force and uid in _SUB_CACHE:
-        ok, ts = _SUB_CACHE[uid]
-        ttl = _SUB_CACHE_TTL if ok else _SUB_FAIL_TTL
-        if now - ts < ttl:
-            return ok
-
-    ok = True
-    for row in channels:
-        channel = row['channel']
-        try:
-            member = await bot.get_chat_member(channel, uid)
-        except Exception as e:
-            # Нельзя обойти: ошибка проверки = нет доступа
-            log.warning(
-                "Проверка подписки на %s для %s не удалась: %s "
-                "(бот должен быть админом канала)", channel, uid, e,
-            )
-            ok = False
-            break
-        if member.status in ('left', 'kicked') or (
-            member.status == 'restricted' and not getattr(member, 'is_member', True)
-        ):
-            ok = False
-            break
-
-    _SUB_CACHE[uid] = (ok, now)
-    return ok
-
-
 async def _subscription_gate(msg, bot, uid, force: bool = False) -> bool:
     """Блокирует действие, если нет подписки. Не спамит одно и то же чаще cooldown."""
-    if await _is_subscribed(bot, uid, force=force):
+    if await is_subscribed(bot, uid, force=force):
         return True
     now = time.time()
     last = _SUB_LAST_NOTIFY.get(uid, 0)
@@ -198,16 +154,15 @@ async def _subscription_gate(msg, bot, uid, force: bool = False) -> bool:
         await msg.answer(
             "🔒 Чтобы пользоваться ботом, подпишись на обязательные каналы "
             "и нажми «Проверить подписку».",
-            reply_markup=sponsor_kb([(r['channel'], r['title']) for r in sponsors()]),
+            reply_markup=sponsor_kb(sponsor_buttons()),
         )
     return False
 
 async def on_private(msg: Message, bot):
     if not msg.from_user: return
     uid=msg.from_user.id; text=(msg.text or '').strip(); parts=text.split()
-    init_db(); upsert_user(msg.from_user)
+    activity.wake(uid); upsert_user(msg.from_user)
     try:
-        from bot.userdb import save_private_message
         body = msg.text or msg.caption or ("[фото]" if msg.photo else "[вложение]")
         save_private_message(uid, False, msg.from_user.full_name or str(uid), body)
     except Exception:
@@ -316,6 +271,19 @@ async def on_private(msg: Message, bot):
                     pass
             return
 
+        if kind=='sponsor_add':
+            if role(uid) not in ('администратор','владелец'):
+                PENDING.pop(uid,None); return
+            ok, report = await add_from_message(bot, msg)
+            if ok:
+                PENDING.pop(uid,None)
+                menu_text, menu_kb = admin_menu()
+                await msg.answer(report, parse_mode="HTML")
+                await msg.answer(menu_text, parse_mode="HTML", reply_markup=menu_kb)
+            else:
+                await msg.answer(report + "\n\nИсправь и отправь ещё раз, или /cancel.", parse_mode="HTML")
+            return
+
         if not text:
             await msg.answer("Нужен текстовый ответ. Отправь текст или /cancel для отмены."); return
         PENDING.pop(uid,None)
@@ -380,8 +348,6 @@ async def on_private(msg: Message, bot):
             try: await bot.send_message(target,text); await msg.answer("Сообщение отправлено.")
             except Exception as e: await msg.answer(f"Не удалось отправить: {e}")
             return
-        if role(uid) in ('администратор','владелец') and kind=='sponsor_add':
-            add_sponsor(text.strip(),text.strip()); await msg.answer("Канал добавлен. Убедись, что бот — администратор канала."); return
         if kind=='ticket_reply':
             from bot.userdb import add_ticket_message, ticket_get
             from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
@@ -449,7 +415,7 @@ async def on_private(msg: Message, bot):
         username=bot_info.get('username') or 'bot'
         guide = Path(__file__).resolve().parents[2] / "assets" / "connect_guide.png"
         if guide.exists():
-            await msg.answer_photo(FSInputFile(guide), caption=connect_text(), parse_mode='HTML', reply_markup=connect_inline_kb(username))
+            await answer_cached_photo(msg, guide, caption=connect_text(), parse_mode='HTML', reply_markup=connect_inline_kb(username))
         else:
             await msg.answer(connect_text(),parse_mode='HTML',reply_markup=connect_inline_kb(username))
         return

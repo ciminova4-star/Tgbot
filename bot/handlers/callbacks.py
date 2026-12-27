@@ -9,7 +9,7 @@ from bot.handlers.commands import (
     new_ttt, ttt_status, ttt_board_text, ttt_symbol,
 )
 from bot.keyboards import (
-    mute_kb, ttt_kb, ttt_invite_kb, blackjack_kb, hangman_kb, riddle_kb,
+    mute_kb, ttt_kb, ttt_invite_kb, blackjack_kb, hangman_kb, riddle_kb, admin_kb,
     truth_kb, either_kb, sections_kb, commands_in_section_kb, command_card_kb,
     again_kb, rps_kb, rps_pvp_kb, rps_invite_kb,
 )
@@ -18,9 +18,10 @@ from bot.lists_data import TRUTH, DARE, RIDDLES
 from bot.storage import (
     owner_data, chat_data, active_games, polls, save, duration, mute_left, mute_text, touch,
 )
+from bot import sponsors as sponsor_service
 from bot.ctx import Ctx
 from bot.config import OWNER_ID
-from bot.userdb import (list_users, get_user, set_role, set_blocked, ticket_list, ticket_get, close_ticket, sponsors, add_sponsor, del_sponsor, is_blocked)
+from bot.userdb import (list_users, get_user, set_role, set_blocked, ticket_list, ticket_get, close_ticket, del_sponsor, is_blocked)
 from bot.handlers.private import PENDING, _user_card, _user_admin_kb, _subscription_gate
 
 
@@ -46,9 +47,8 @@ async def handle_callback(cb: CallbackQuery, bot, conn=None):
 
     # Public sponsor check (принудительная перепроверка, без кэша)
     if data == "sponsor:check":
-        from bot.handlers.private import _is_subscribed, _SUB_CACHE, _SUB_LAST_NOTIFY
-        _SUB_CACHE.pop(user_id, None)
-        if await _is_subscribed(bot, user_id, force=True):
+        from bot.handlers.private import _SUB_LAST_NOTIFY
+        if await sponsor_service.is_subscribed(bot, user_id, force=True):
             _SUB_LAST_NOTIFY.pop(user_id, None)
             await cb.message.answer("✅ Подписка подтверждена! Добро пожаловать.")
             await cb.answer("Готово")
@@ -308,15 +308,26 @@ async def handle_callback(cb: CallbackQuery, bot, conn=None):
                 PENDING[user_id]={"kind":"ticket_reply","target":t['user_id'],"ticket":tid}; await cb.message.answer(f"Напиши ответ пользователю по тикету #{tid}. /cancel — отмена.")
             else: await cb.answer("Сначала возьми тикет в работу",show_alert=True)
             return await cb.answer()
-        if data == "adm:sponsors":
-            from aiogram.types import InlineKeyboardMarkup,InlineKeyboardButton
-            rows=[[InlineKeyboardButton(text=f"Удалить {x['channel']}",callback_data=f"adm:sponsor_del:{x['channel']}")] for x in sponsors()]
-            rows.append([InlineKeyboardButton(text="Добавить канал",callback_data="adm:sponsor_add")])
-            await cb.message.edit_text("📢 Обязательные каналы:",reply_markup=InlineKeyboardMarkup(inline_keyboard=rows)); return await cb.answer()
+        if data == "adm:menu":
+            PENDING.pop(user_id, None)
+            await cb.message.edit_text("🛠 <b>Панель администратора</b>", parse_mode="HTML", reply_markup=admin_kb())
+            return await cb.answer()
+        if parts[1] in ("sponsors", "sponsor_del"):
+            if parts[1] == "sponsor_del":
+                if not parts[2].isdigit():
+                    return await cb.answer("Кнопка устарела, открой список заново", show_alert=True)
+                del_sponsor(int(parts[2])); sponsor_service.reset_cache()
+                await cb.answer("Канал удалён")
+            else:
+                await cb.answer()
+            text, kb = sponsor_service.admin_menu()
+            await cb.message.edit_text(text, parse_mode="HTML", reply_markup=kb); return
         if parts[1] == "sponsor_add":
-            PENDING[user_id]={"kind":"sponsor_add"}; await cb.message.answer("Отправь @username или ID канала. Бот должен быть администратором канала."); return await cb.answer()
-        if parts[1] == "sponsor_del":
-            del_sponsor(parts[2]); await cb.answer("Канал удалён"); await cb.message.edit_text("Список каналов обновлён."); return
+            PENDING[user_id]={"kind":"sponsor_add"}
+            await cb.message.answer(sponsor_service.HELP, parse_mode="HTML"); return await cb.answer()
+        if parts[1] == "sponsor_check":
+            await cb.answer("Проверяю…")
+            await cb.message.answer(await sponsor_service.diagnose(bot), parse_mode="HTML"); return
         if parts[1] == "noop": return await cb.answer()
         return await cb.answer()
 

@@ -16,13 +16,20 @@ from bot.config import BOT_TOKEN, OWNER_ID, PUBLIC_MODE, is_allowed, PROXY
 from bot.ctx import Ctx
 from bot.storage import (
     connections, history, tasks, save, db, active_games, owner_data, touch,
-    remember_connection, bot_info, chat_data,
+    remember_connection, bot_info, chat_data, flush_loop, flush_data,
 )
 from bot.handlers.commands import command
 from bot.handlers.incoming import incoming, handle_guess_and_text_games
 from bot.handlers.callbacks import handle_callback
 from bot.handlers.private import on_private, setup_commands, PENDING, _user_card, _user_admin_kb
-from bot.userdb import init_db, upsert_user, set_connection, role, is_blocked, list_users, ticket_list, ticket_get, close_ticket, add_sponsor, del_sponsor, sponsors, get_user, set_role, set_blocked
+from bot import activity
+from bot.services.external import close_http
+from bot.sleeper import sleeper_loop
+from bot.sponsors import is_subscribed
+from bot.userdb import (
+    init_db, upsert_user, set_connection, role, is_blocked, get_user, set_role,
+    save_business_message, save_private_message, flush_logs,
+)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("bot")
@@ -81,7 +88,7 @@ class ResilientAiohttpSession(AiohttpSession):
 
 @dp.business_connection()
 async def on_connection(conn: BusinessConnection, bot: Bot):
-    init_db()
+    activity.wake(conn.user.id)
     upsert_user(conn.user)
     set_connection(conn.user.id, conn.is_enabled)
     if conn.user.id == OWNER_ID:
@@ -147,12 +154,9 @@ async def on_business(msg: Message, bot: Bot):
         return
     remember_connection(conn.user.id, conn.id)
     upsert_user(conn.user)
-    from bot.userdb import touch_user
-    touch_user(conn.user.id)
 
     # Persist the Business conversation so the owner can inspect/reply from /admin.
     try:
-        from bot.userdb import save_business_message
         sender_obj = msg.from_user
         sender_name = ("Вы" if sender_obj and sender_obj.id == conn.user.id else
                        ((sender_obj.full_name or sender_obj.username or str(sender_obj.id)) if sender_obj else "Собеседник"))
@@ -174,9 +178,10 @@ async def on_business(msg: Message, bot: Bot):
     # owner command
     m = re.match(r"\.(\w+)(?:\s+(.*))?$", msg.text or "", re.S) if mine else None
     if m:
+        activity.wake(c.owner)
         try:
-            from bot.handlers.private import _is_subscribed, _SUB_LAST_NOTIFY, _SUB_NOTIFY_COOLDOWN
-            if not await _is_subscribed(bot, c.owner):
+            from bot.handlers.private import _SUB_LAST_NOTIFY, _SUB_NOTIFY_COOLDOWN
+            if not await is_subscribed(bot, c.owner):
                 # Не спамим в личку на каждую точку-команду — максимум раз в 10 минут
                 now_ts = time.time()
                 last = _SUB_LAST_NOTIFY.get(c.owner, 0)
@@ -255,6 +260,7 @@ async def on_callback(cb: CallbackQuery, bot: Bot):
                 connections[bcid] = conn
             except Exception:
                 pass
+    activity.wake(cb.from_user.id)
     try:
         await handle_callback(cb, bot, conn)
     except Exception:
@@ -327,7 +333,6 @@ async def reminders(bot: Bot):
 async def main():
     init_db()
     if OWNER_ID:
-        from bot.userdb import get_user, set_role
         if not get_user(OWNER_ID):
             class Owner: id=OWNER_ID; username=None; first_name="Владелец"
             upsert_user(Owner())
@@ -343,7 +348,6 @@ async def main():
             chat_id = kwargs.get("chat_id", args[0] if args else None)
             text_body = kwargs.get("text", args[1] if len(args) > 1 else "")
             if chat_id is not None and text_body and not kwargs.get("business_connection_id"):
-                from bot.userdb import get_user, save_private_message
                 if get_user(int(chat_id)):
                     save_private_message(int(chat_id), True, "Бот", str(text_body))
         except Exception:
@@ -353,7 +357,7 @@ async def main():
     me = await bot.get_me()
     bot_info["username"] = me.username or ""
     await setup_commands(bot)
-    worker = asyncio.create_task(reminders(bot))
+    workers = [asyncio.create_task(x) for x in (reminders(bot), flush_loop(), sleeper_loop())]
     web_runner = None
     try:
         from bot.config import WEBAPP_URL
@@ -367,12 +371,12 @@ async def main():
     # Автобэкапы users.db / data.json / .env на устройство
     try:
         from bot.backup import backup_loop
-        asyncio.create_task(backup_loop())
+        workers.append(asyncio.create_task(backup_loop()))
     except Exception:
         log.exception("Backup loop failed to start")
     # Сообщить владельцу актуальный WEBAPP_URL (кнопка в админке)
     try:
-        from bot.config import WEBAPP_URL, OWNER_ID
+        from bot.config import WEBAPP_URL
         if OWNER_ID and WEBAPP_URL:
             from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, WebAppInfo
             kb = InlineKeyboardMarkup(inline_keyboard=[
@@ -388,14 +392,24 @@ async def main():
         bot_info["username"], OWNER_ID or "-", PUBLIC_MODE, "yes" if PROXY else "no",
     )
     try:
-        await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
+        # длинный polling: новые сообщения приходят сразу, а в тишине меньше пустых запросов
+        await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types(), polling_timeout=30)
     finally:
-        worker.cancel()
-        await asyncio.gather(worker, return_exceptions=True)
+        for w in workers:
+            w.cancel()
+        await asyncio.gather(*workers, return_exceptions=True)
         if web_runner:
             await web_runner.cleanup()
+        flush_logs()
+        flush_data()
+        await close_http()
         await bot.session.close()
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    try:
+        import uvloop  # более быстрый цикл событий, если установлен
+    except ImportError:
+        asyncio.run(main())
+    else:
+        uvloop.run(main())

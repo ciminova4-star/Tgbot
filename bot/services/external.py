@@ -8,13 +8,27 @@ import aiohttp
 
 TIMEOUT = aiohttp.ClientTimeout(total=12)
 
+_session: aiohttp.ClientSession | None = None
+
+
+def _http() -> aiohttp.ClientSession:
+    """Общая сессия: не тратим время на новое TLS-соединение при каждом запросе."""
+    global _session
+    if _session is None or _session.closed:
+        _session = aiohttp.ClientSession(timeout=TIMEOUT)
+    return _session
+
+
+async def close_http():
+    if _session and not _session.closed:
+        await _session.close()
+
 
 async def _get_json(url: str, params=None):
-    async with aiohttp.ClientSession(timeout=TIMEOUT) as session:
-        async with session.get(url, params=params) as r:
-            if r.status != 200:
-                raise RuntimeError(f"HTTP {r.status}")
-            return await r.json()
+    async with _http().get(url, params=params) as r:
+        if r.status != 200:
+            raise RuntimeError(f"HTTP {r.status}")
+        return await r.json()
 
 
 async def weather(city: str) -> str:
@@ -151,17 +165,16 @@ async def ai_chat(messages: list, system: str = "") -> str:
         "max_tokens": 600,
         "temperature": 0.7,
     }
-    async with aiohttp.ClientSession(timeout=TIMEOUT) as session:
-        async with session.post(
-            f"{AI_BASE_URL.rstrip('/')}/chat/completions",
-            headers=headers,
-            json=body,
-        ) as r:
-            if r.status != 200:
-                err = await r.text()
-                logging.warning("AI error %s: %s", r.status, err[:200])
-                raise AIError("Ошибка ИИ-сервиса. Проверь ключ, модель и лимиты.")
-            data = await r.json()
+    async with _http().post(
+        f"{AI_BASE_URL.rstrip('/')}/chat/completions",
+        headers=headers,
+        json=body,
+    ) as r:
+        if r.status != 200:
+            err = await r.text()
+            logging.warning("AI error %s: %s", r.status, err[:200])
+            raise AIError("Ошибка ИИ-сервиса. Проверь ключ, модель и лимиты.")
+        data = await r.json()
     try:
         return data["choices"][0]["message"]["content"].strip()
     except Exception:

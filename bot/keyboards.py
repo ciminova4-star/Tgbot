@@ -22,7 +22,7 @@ def connect_inline_kb(username):
     ])
 
 def sponsor_kb(channels):
-    rows = [[InlineKeyboardButton(text=f"📢 {title}", url=(f"https://t.me/{ch.lstrip('@')}") if ch.startswith('@') else f"https://t.me/{ch}" )] for ch,title in channels]
+    rows = [[InlineKeyboardButton(text=f"📢 {title}", url=url)] for title, url in channels]
     rows.append([InlineKeyboardButton(text="🔄 Проверить подписку", callback_data="sponsor:check")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 

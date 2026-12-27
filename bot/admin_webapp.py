@@ -1,6 +1,7 @@
 """Полноценная защищённая админ-панель Telegram WebApp."""
 from __future__ import annotations
 
+import asyncio
 import hmac
 import logging
 import re
@@ -10,7 +11,9 @@ from aiohttp import web
 from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 
 from bot.config import ADMIN_PASSWORD, WEBAPP_HOST, WEBAPP_PORT, WEBAPP_URL, OWNER_ID
+from bot.storage import flush_data
 from bot.userdb import (
+    flush_logs,
     list_users,
     get_user,
     find_user,
@@ -783,7 +786,6 @@ def create_app(bot):
 
         ids = list(all_user_ids())
         ok = fail = 0
-        import asyncio
         for uid in ids:
             try:
                 if photo and re.match(r"^https?://", photo, re.I):
@@ -834,6 +836,7 @@ def create_app(bot):
     async def system(request):
         _admin(request)
         from bot.userdb import conn as db_conn
+        flush_logs()
         with db_conn() as c:
             users_n = c.execute("SELECT COUNT(*) FROM users").fetchone()[0]
             biz_n = c.execute("SELECT COUNT(*) FROM business_chats").fetchone()[0]
@@ -850,7 +853,9 @@ def create_app(bot):
 
     async def backup_now(request):
         _admin(request)
-        path = run_backup("manual")
+        flush_logs()
+        flush_data()
+        path = await asyncio.to_thread(run_backup, "manual")
         if not path:
             raise web.HTTPInternalServerError(text='{"error":"Бэкап не создан"}', content_type="application/json")
         return web.json_response({"ok": True, "path": str(path)})

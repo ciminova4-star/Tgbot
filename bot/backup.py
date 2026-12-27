@@ -1,12 +1,16 @@
 """Автоматические бэкапы users.db, data.json и .env на устройство."""
 from __future__ import annotations
 
+import asyncio
 import logging
 import shutil
+import sqlite3
 import time
 from pathlib import Path
 
 from bot.config import DATA_PATH
+from bot.storage import flush_data
+from bot.userdb import flush_logs
 
 log = logging.getLogger("backup")
 
@@ -36,7 +40,16 @@ def run_backup(reason: str = "auto") -> Path | None:
             (ENV_PATH, ".env"),
         ):
             if src.exists():
-                shutil.copy2(src, dest / name)
+                if src == DB_PATH:
+                    # обычное копирование теряет свежие записи из WAL
+                    a, b = sqlite3.connect(src), sqlite3.connect(dest / name)
+                    try:
+                        a.backup(b)
+                    finally:
+                        a.close()
+                        b.close()
+                else:
+                    shutil.copy2(src, dest / name)
                 copied.append(name)
 
         # prune old
@@ -80,8 +93,10 @@ def list_backups(limit: int = 15) -> list[dict]:
 
 async def backup_loop():
     """Фоновая задача: бэкап при старте и далее по расписанию."""
-    import asyncio
-    run_backup("startup")
+    reason = "startup"
     while True:
+        flush_logs()
+        flush_data()
+        await asyncio.to_thread(run_backup, reason)
+        reason = "auto"
         await asyncio.sleep(INTERVAL_SEC)
-        run_backup("auto")

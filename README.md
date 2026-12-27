@@ -11,7 +11,7 @@
 ## Установка
 
 ```bash
-cd Tgbot12
+cd tgbot_new
 python -m venv .venv
 # Windows: .venv\Scripts\activate
 source .venv/bin/activate
@@ -28,7 +28,7 @@ cp .env.example .env
 pkg update && pkg upgrade -y
 pkg install python -y
 termux-setup-storage
-cd ~/storage/downloads/Tgbot12
+cd ~/storage/downloads/tgbot_new
 python -m venv ~/tgbot_env
 source ~/tgbot_env/bin/activate
 python -m pip install --upgrade pip
@@ -133,7 +133,7 @@ data.json              # появляется после первого запу
 # systemd пример
 # /etc/systemd/system/tgbot.service
 # [Service]
-# WorkingDirectory=/path/to/Tgbot12
+# WorkingDirectory=/path/to/tgbot_new
 # ExecStart=/path/to/.venv/bin/python bot.py
 # Restart=always
 sudo systemctl enable --now tgbot
@@ -240,7 +240,7 @@ Telegram выдаёт пользователю только те номинал�
 - `STARS_OWNER_USERNAME=Homigg`;
 - `STARS_SESSION=stars_owner`.
 
-Команды (из папки `Tgbot12`):
+Команды (из папки `tgbot_new`):
 ```bash
 python -m pip install --upgrade pip
 python -m pip install -r requirements.txt
